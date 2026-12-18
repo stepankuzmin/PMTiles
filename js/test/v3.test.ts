@@ -306,6 +306,44 @@ describe("pmtiles v3", () => {
     assert.strictEqual(5, mockServer.numRequests);
   });
 
+  for (const etag of [undefined, 'W/"weak"']) {
+    test(`refreshes a short tile range with ${
+      etag ?? "no ETag"
+    }`, async (t) => {
+      const file = new TestNodeFileSource(
+        "test/data/test_fixture_1.pmtiles",
+        "1"
+      );
+      const ranges: string[] = [];
+      t.mock.method(
+        globalThis,
+        "fetch",
+        async (_url: string, init: RequestInit) => {
+          const range = new Headers(init.headers).get("range") as string;
+          ranges.push(range);
+          const [start, end] = range.slice(6).split("-").map(Number);
+          const { data } = await file.getBytes(start, end - start + 1);
+          return new Response(data, {
+            status: 206,
+            headers: etag ? { etag } : {},
+          });
+        }
+      );
+
+      const archive = new PMTiles("http://localhost:1337/example.pmtiles");
+      await archive.getHeader();
+      file.replaceData("test/data/test_fixture_2.pmtiles");
+      const tile = await archive.getZxy(0, 0, 0);
+      assert.equal(tile?.data.byteLength, 47);
+      assert.deepEqual(ranges, [
+        "bytes=0-16383",
+        "bytes=399-467",
+        "bytes=0-16383",
+        "bytes=399-465",
+      ]);
+    });
+  }
+
   test("weak etags", async () => {
     mockServer.reset();
     const p = new PMTiles("http://localhost:1337/example.pmtiles");

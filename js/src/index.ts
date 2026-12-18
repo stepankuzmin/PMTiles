@@ -466,9 +466,14 @@ export class FetchSource implements Source {
       );
     }
 
-    const a = await resp.arrayBuffer();
+    const data = await resp.arrayBuffer();
+    // Only the initial header read can legitimately extend past EOF.
+    if (offset > 0 && resp.status === 206 && data.byteLength < length) {
+      this.mustReload = true;
+      throw new EtagMismatch("Range shorter than the cached archive entry");
+    }
     return {
-      data: a,
+      data,
       etag: newEtag || undefined,
       cacheControl: resp.headers.get("Cache-Control") || undefined,
       expires: resp.headers.get("Expires") || undefined,
