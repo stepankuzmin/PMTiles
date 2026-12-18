@@ -390,6 +390,16 @@ export class FetchSource implements Source {
     passedSignal?: AbortSignal,
     etag?: string
   ): Promise<RangeResponse> {
+    return this.fetchRange(offset, length, passedSignal, etag);
+  }
+
+  private async fetchRange(
+    offset: number,
+    length: number,
+    passedSignal: AbortSignal | undefined,
+    etag: string | undefined,
+    retry?: { minimum: number; etag: string | null }
+  ): Promise<RangeResponse> {
     let controller: AbortController | undefined;
     let signal: AbortSignal | undefined;
     if (passedSignal) {
@@ -409,7 +419,9 @@ export class FetchSource implements Source {
     // CORs configuration should expose ETag.
     // if any etag mismatch is detected, we need to ignore the browser cache
     let cache: "no-store" | "reload" | undefined;
-    if (this.mustReload) {
+    if (retry) {
+      cache = "no-store";
+    } else if (this.mustReload) {
       cache = "reload";
     } else if (this.chromeWindowsNoCache) {
       cache = "no-store";
@@ -422,13 +434,14 @@ export class FetchSource implements Source {
       credentials: this.credentials,
     });
 
-    // handle edge case where the archive is < 16384 kb total.
+    // Some servers reject the initial 16 KiB read for small archives.
+    let actualLength: number | undefined;
     if (offset === 0 && resp.status === 416) {
       const contentRange = resp.headers.get("Content-Range");
       if (!contentRange || !contentRange.startsWith("bytes */")) {
         throw new Error("Missing content-length on 416 response");
       }
-      const actualLength = +contentRange.substr(8);
+      actualLength = +contentRange.substr(8);
       requestHeaders.set("range", `bytes=0-${actualLength - 1}`);
       resp = await fetch(this.url, {
         signal: signal,
@@ -466,9 +479,55 @@ export class FetchSource implements Source {
       );
     }
 
-    const a = await resp.arrayBuffer();
+    const data = await resp.arrayBuffer();
+    if (resp.status === 206 && data.byteLength < length) {
+      const range = resp.headers
+        .get("Content-Range")
+        ?.match(/^bytes \d+-(\d+)\/(\d+|\*)$/i);
+      const total = range && range[2] !== "*" ? Number(range[2]) : undefined;
+      // Only the initial read can legitimately extend past the end of the archive.
+      if (offset > 0 && total !== undefined && offset + length > total) {
+        this.mustReload = true;
+        throw new EtagMismatch(
+          "Cached range extends past the end of the archive"
+        );
+      }
+      let expected = length;
+      if (offset === 0) {
+        // A retry can return a different archive. Prefer its declared size.
+        if (total !== undefined) {
+          expected = Math.min(actualLength ?? length, total);
+        } else {
+          const size = range ? Number(range[1]) + 1 : Number(contentLength);
+          const sameVersion = newEtag && newEtag === retry?.etag;
+          const minimum = sameVersion || !size ? retry?.minimum : undefined;
+          expected = Math.max(actualLength ?? minimum ?? 1, size);
+          if (!size && retry && !sameVersion && data.byteLength < expected) {
+            expected = Math.min(expected, archiveLength(data) ?? expected);
+          }
+        }
+      }
+      if (data.byteLength < expected) {
+        if (retry) {
+          const message = `Incomplete range: expected ${expected} bytes, got ${data.byteLength}`;
+          // CORS can hide both the archive size and a change of version.
+          if (offset > 0 && total === undefined && !(etag && newEtag)) {
+            this.mustReload = true;
+            throw new EtagMismatch(message);
+          }
+          throw new Error(message);
+        }
+        return this.fetchRange(
+          offset,
+          actualLength ?? length,
+          passedSignal,
+          etag,
+          { minimum: expected, etag: newEtag }
+        );
+      }
+    }
     return {
-      data: a,
+      data,
       etag: newEtag || undefined,
       cacheControl: resp.headers.get("Cache-Control") || undefined,
       expires: resp.headers.get("Expires") || undefined,
@@ -481,6 +540,20 @@ export function getUint64(v: DataView, offset: number): number {
   const wh = v.getUint32(offset + 4, true);
   const wl = v.getUint32(offset + 0, true);
   return wh * 2 ** 32 + wl;
+}
+
+// A chunked retry can return a smaller archive without exposing either HTTP length.
+function archiveLength(data: ArrayBuffer): number | undefined {
+  if (data.byteLength < HEADER_SIZE_BYTES) return;
+  const view = new DataView(data);
+  if (view.getUint16(0, true) !== 0x4d50 || view.getUint8(7) !== 3) return;
+  const h = bytesToHeader(data);
+  return Math.max(
+    h.rootDirectoryOffset + h.rootDirectoryLength,
+    h.jsonMetadataOffset + h.jsonMetadataLength,
+    h.leafDirectoryOffset + (h.leafDirectoryLength ?? 0),
+    h.tileDataOffset + (h.tileDataLength ?? 0)
+  );
 }
 
 /**
@@ -794,6 +867,9 @@ export class SharedPromiseCache {
           this.prune();
         })
         .catch((e) => {
+          if (this.cache.get(cacheKey)?.data === p) {
+            this.cache.delete(cacheKey);
+          }
           reject(e);
         });
     });
@@ -853,19 +929,29 @@ export class SharedPromiseCache {
     this.trackSignal(cacheKey, pending, signal ?? new AbortController().signal);
     this.pendingFetches.set(cacheKey, pending);
 
-    const p = new Promise<Entry[]>((resolve, reject) => {
-      getDirectory(source, this.decompress, offset, length, header, ac.signal)
-        .then((directory) => {
-          this.pendingFetches.delete(cacheKey);
-          resolve(directory);
-          this.prune();
-        })
-        .catch((e) => {
-          reject(e);
-        });
-    });
+    const p = getDirectory(
+      source,
+      this.decompress,
+      offset,
+      length,
+      header,
+      ac.signal
+    );
     this.cache.set(cacheKey, { lastUsed: this.counter++, data: p });
-    return p;
+    try {
+      const directory = await p;
+      this.prune();
+      return directory;
+    } catch (e) {
+      if (this.cache.get(cacheKey)?.data === p) {
+        this.cache.delete(cacheKey);
+      }
+      throw e;
+    } finally {
+      if (this.pendingFetches.get(cacheKey) === pending) {
+        this.pendingFetches.delete(cacheKey);
+      }
+    }
   }
 
   prune() {
@@ -886,21 +972,17 @@ export class SharedPromiseCache {
 
   async invalidate(source: Source) {
     const key = source.getKey();
-    if (this.invalidations.get(key)) {
-      return await this.invalidations.get(key);
+    const pending = this.invalidations.get(key);
+    if (pending) return pending;
+
+    this.cache.delete(key);
+    const refresh = this.getHeader(source).then(() => undefined);
+    this.invalidations.set(key, refresh);
+    try {
+      await refresh;
+    } finally {
+      this.invalidations.delete(key);
     }
-    this.cache.delete(source.getKey());
-    const p = new Promise<void>((resolve, reject) => {
-      this.getHeader(source)
-        .then((h) => {
-          resolve();
-          this.invalidations.delete(key);
-        })
-        .catch((e) => {
-          reject(e);
-        });
-    });
-    this.invalidations.set(key, p);
   }
 }
 
@@ -1014,7 +1096,7 @@ export class PMTiles {
       return await this.getZxyAttempt(z, x, y, signal);
     } catch (e) {
       if (e instanceof EtagMismatch) {
-        this.cache.invalidate(this.source);
+        await this.cache.invalidate(this.source);
         return await this.getZxyAttempt(z, x, y, signal);
       }
       throw e;
@@ -1047,7 +1129,7 @@ export class PMTiles {
       return await this.getMetadataAttempt();
     } catch (e) {
       if (e instanceof EtagMismatch) {
-        this.cache.invalidate(this.source);
+        await this.cache.invalidate(this.source);
         return await this.getMetadataAttempt();
       }
       throw e;

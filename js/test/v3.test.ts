@@ -306,6 +306,153 @@ describe("pmtiles v3", () => {
     assert.strictEqual(5, mockServer.numRequests);
   });
 
+  for (const exposeRange of [true, false]) {
+    for (const tag of ["missing", "weak"]) {
+      const visibility = exposeRange ? "visible" : "hidden";
+      test(`refreshes a stale tile range with a ${tag} ETag and ${visibility} Content-Range`, async (t) => {
+        let file = fs.readFileSync("test/data/test_fixture_1.pmtiles");
+        const ranges: string[] = [];
+        t.mock.method(
+          globalThis,
+          "fetch",
+          async (_url: string, init: RequestInit) => {
+            const range = new Headers(init.headers).get("range") as string;
+            ranges.push(range);
+            const [start, last] = range.slice(6).split("-").map(Number);
+            const end = Math.min(last, file.length - 1);
+            const headers = new Headers({
+              "Content-Length": String(end - start + 1),
+            });
+            if (exposeRange)
+              headers.set(
+                "Content-Range",
+                `bytes ${start}-${end}/${file.length}`
+              );
+            if (tag === "weak") headers.set("etag", `W/"${file.length}"`);
+            return new Response(file.subarray(start, end + 1), {
+              status: 206,
+              headers,
+            });
+          }
+        );
+
+        const archive = new PMTiles("http://localhost:1337/example.pmtiles");
+        await archive.getHeader();
+        file = fs.readFileSync("test/data/test_fixture_2.pmtiles");
+        const tile = await archive.getZxy(0, 0, 0);
+        assert.equal(tile?.data.byteLength, 47);
+        assert.deepEqual(ranges, [
+          "bytes=0-16383",
+          "bytes=399-467",
+          ...(exposeRange ? [] : ["bytes=399-467"]),
+          "bytes=0-16383",
+          "bytes=399-465",
+        ]);
+      });
+    }
+  }
+
+  for (const [header, tag] of [
+    ["Content-Range", "strong"],
+    ["Content-Length", "strong"],
+    ["Content-Length", "weak"],
+    ["Content-Length", "missing"],
+    ["no retry length", "strong"],
+    ["no retry length", "weak"],
+    ["no retry length", "missing"],
+  ]) {
+    test(`accepts a smaller archive on retry with ${header} and a ${tag} ETag`, async (t) => {
+      const first = fs.readFileSync("test/data/test_fixture_1.pmtiles");
+      const replacement = fs.readFileSync("test/data/test_fixture_2.pmtiles");
+      let reads = 0;
+      t.mock.method(globalThis, "fetch", async () => {
+        const initial = ++reads === 1;
+        const file = initial ? first : replacement;
+        const size = file.length;
+        const headers = new Headers();
+        if (header === "Content-Range") {
+          headers.set(header, `bytes 0-${size - 1}/${size}`);
+        } else if (initial || header === "Content-Length") {
+          headers.set("Content-Length", String(size));
+        }
+        if (tag !== "missing") {
+          const prefix = tag === "weak" ? "W/" : "";
+          headers.set("etag", `${prefix}"${size}"`);
+        }
+        return new Response(initial ? file.subarray(0, 300) : file, {
+          status: 206,
+          headers,
+        });
+      });
+      const archive = new PMTiles("http://localhost:1337/example.pmtiles");
+      const result = await archive.getHeader();
+      assert.equal(result.tileDataLength, 67);
+      assert.equal(
+        result.etag,
+        tag === "strong" ? `"${replacement.length}"` : undefined
+      );
+      assert.equal(reads, 2);
+    });
+  }
+
+  test("rejects a truncated replacement without length headers", async (t) => {
+    const file = fs.readFileSync("test/data/test_fixture_2.pmtiles");
+    const fetch = t.mock.method(
+      globalThis,
+      "fetch",
+      async () =>
+        new Response(file.subarray(0, file.length - 1), { status: 206 })
+    );
+    fetch.mock.mockImplementationOnce(
+      async () =>
+        new Response(null, {
+          status: 206,
+          headers: { "Content-Length": "468" },
+        })
+    );
+    const archive = new PMTiles("http://localhost:1337/example.pmtiles");
+    await assert.rejects(archive.getHeader(), /Incomplete/);
+  });
+
+  test("recovers after a failed ETag refresh", async (t) => {
+    mockServer.reset();
+    mockServer.etag = "a";
+    const archive = new PMTiles("http://localhost:1337/example.pmtiles");
+    await archive.getHeader();
+    const fetch = t.mock.method(
+      globalThis,
+      "fetch",
+      async () => new Response(null, { status: 206, headers: { etag: "b" } })
+    );
+    await assert.rejects(archive.getZxy(0, 0, 0), /Incomplete/);
+    fetch.mock.restore();
+    mockServer.etag = "b";
+    await archive.getHeader();
+    mockServer.etag = "c";
+    assert.ok(await archive.getZxy(0, 0, 0));
+  });
+
+  test("fetches a directory again after two incomplete reads", async (t) => {
+    const source = new FetchSource("http://localhost:1337/small.pmtiles");
+    const header = await new PMTiles(source).getHeader();
+    const cache = new SharedPromiseCache();
+    const read = () =>
+      cache.getDirectory(
+        source,
+        header.rootDirectoryOffset,
+        header.rootDirectoryLength,
+        header
+      );
+    const fetch = t.mock.method(
+      globalThis,
+      "fetch",
+      async () => new Response(null, { status: 206 })
+    );
+    await assert.rejects(read(), /Incomplete/);
+    fetch.mock.restore();
+    assert.ok((await read()).length);
+  });
+
   test("weak etags", async () => {
     mockServer.reset();
     const p = new PMTiles("http://localhost:1337/example.pmtiles");
@@ -410,6 +557,131 @@ describe("pmtiles v3", () => {
 });
 
 describe("FetchSource", () => {
+  test("retries an empty range without caching", async (t) => {
+    const fetch = t.mock.method(
+      globalThis,
+      "fetch",
+      async () => new Response("ab", { status: 206 })
+    );
+    fetch.mock.mockImplementationOnce(
+      async () => new Response(null, { status: 206 })
+    );
+    const source = new FetchSource("http://localhost:1337/example.pmtiles");
+    const { data } = await source.getBytes(1, 2);
+    assert.equal(new TextDecoder().decode(data), "ab");
+    assert.equal(fetch.mock.callCount(), 2);
+    const retry = fetch.mock.calls[1].arguments[1];
+    assert.equal(retry?.cache, "no-store");
+    assert.equal(new Headers(retry?.headers).get("range"), "bytes=1-2");
+  });
+
+  test("rejects a truncated range after one retry", async (t) => {
+    const fetch = t.mock.method(
+      globalThis,
+      "fetch",
+      async () => new Response("a", { status: 206 })
+    );
+    const source = new FetchSource("http://localhost:1337/example.pmtiles");
+    await assert.rejects(source.getBytes(1, 2), /Incomplete/);
+    assert.equal(fetch.mock.callCount(), 2);
+  });
+
+  test("retries a short initial read even when caching is disabled", async (t) => {
+    const fetch = t.mock.method(
+      globalThis,
+      "fetch",
+      async () =>
+        new Response("a", {
+          status: 206,
+          headers: { "Content-Range": "bytes 0-1/2" },
+        })
+    );
+    const source = new FetchSource("http://localhost:1337/small.pmtiles");
+    source.chromeWindowsNoCache = true;
+    await assert.rejects(source.getBytes(0, 16384), /Incomplete/);
+    assert.equal(fetch.mock.callCount(), 2);
+  });
+
+  test("fetches the header again after a failed retry", async (t) => {
+    const file = fs.readFileSync("test/data/test_fixture_1.pmtiles");
+    let reads = 0;
+    t.mock.method(
+      globalThis,
+      "fetch",
+      async () =>
+        new Response(++reads <= 2 ? file.subarray(0, 300) : file, {
+          status: 206,
+          headers: {
+            "Content-Range": `bytes 0-${file.length - 1}/${file.length}`,
+          },
+        })
+    );
+    const archive = new PMTiles("http://localhost:1337/example.pmtiles");
+    await assert.rejects(archive.getHeader(), /Incomplete/);
+    assert.equal((await archive.getHeader()).specVersion, 3);
+    assert.equal(reads, 3);
+  });
+
+  test("preserves the archive length from a 416 on retry", async (t) => {
+    const fetch = t.mock.method(
+      globalThis,
+      "fetch",
+      async () => new Response("short", { status: 206 })
+    );
+    fetch.mock.mockImplementationOnce(
+      async () =>
+        new Response(null, {
+          status: 416,
+          headers: { "Content-Range": "bytes */468" },
+        })
+    );
+    const source = new FetchSource("http://localhost:1337/small.pmtiles");
+    await assert.rejects(
+      source.getBytes(0, 16384),
+      /expected 468 bytes, got 5/
+    );
+    assert.equal(fetch.mock.callCount(), 3);
+  });
+
+  test("retries a range that stops before the end of a small archive", async (t) => {
+    const fetch = t.mock.method(
+      globalThis,
+      "fetch",
+      async () =>
+        new Response("ab", {
+          status: 206,
+          headers: { "Content-Range": "bytes 0-1/2" },
+        })
+    );
+    fetch.mock.mockImplementationOnce(
+      async () =>
+        new Response("a", {
+          status: 206,
+          headers: { "Content-Range": "bytes 0-0/2" },
+        })
+    );
+    const source = new FetchSource("http://localhost:1337/small.pmtiles");
+    const { data } = await source.getBytes(0, 16384);
+    assert.equal(data.byteLength, 2);
+    assert.equal(fetch.mock.callCount(), 2);
+  });
+
+  test("accepts a complete small archive", async (t) => {
+    const fetch = t.mock.method(
+      globalThis,
+      "fetch",
+      async () =>
+        new Response("ab", {
+          status: 206,
+          headers: { "Content-Range": "bytes 0-1/2" },
+        })
+    );
+    const source = new FetchSource("http://localhost:1337/small.pmtiles");
+    const { data } = await source.getBytes(0, 16384);
+    assert.equal(data.byteLength, 2);
+    assert.equal(fetch.mock.callCount(), 1);
+  });
+
   test("customHeaders are sent with requests", async () => {
     mockServer.reset();
     const source = new FetchSource(
